@@ -1,0 +1,31 @@
+[project]
+name = "homework4"
+version = "0.1.0"
+description = "Ukrainian school math problems: prompting strategies and SFT of Gemma 3 4B on generated code labels."
+requires-python = ">=3.12"
+dependencies = [
+    # GPU stack, pinned to the versions in the Modal image (src/homework4/modal_app.py),
+    # because deterministic runs reproduce only on the same software.
+    "torch==2.14.1",
+    "transformers==5.24.1",
+    "peft==0.22.0",
+    "accelerate==1.16.0",
+    "polars==2.2.0",
+    "numpy",
+    "sentencepiece",
+    "protobuf",
+    # Remote backends.
+    "modal",
+    "openai",
+    "python-decouple",
+]
+
+[build-system]
+requires = ["uv_build>=0.13,<0.14"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "black>=26.10.1",
+    "isort>=9.0.2",
+]
