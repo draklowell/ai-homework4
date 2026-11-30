@@ -15,6 +15,14 @@ Usage:
         --data data/synthethic/train.parquet --epochs 1
     modal volume get homework4-results sft/lora-r16-synth results/sft/
 
+    # Experiment 3: continue the synthetic adapter on Qwen reasoning traces
+    # (homework4.distill), evaluated with the tools-think prompting method.
+    modal run --detach -m homework4.modal_app::sft --run-name lora-r16-synth-think \
+        --data data/distilled/train.parquet --epochs 1 \
+        --system-prompt prompts/tools-think.txt \
+        --init-adapter /results/sft/lora-r16-synth/adapter --eval-method tools-think
+    modal volume get homework4-results sft/lora-r16-synth-think results/sft/
+
 Outputs go to the `homework4-results` Volume, mirroring the local results/ folder.
 The GPU types and every library version are pinned, because deterministic runs
 reproduce bit for bit only on the same hardware and software. The Hugging Face
@@ -38,7 +46,14 @@ EVALUATION_GPU = "A10"
 TRAINING_GPU = "L40S"
 EVALUATION_TIMEOUT_SECONDS = 10 * 60 * 60
 TRAINING_TIMEOUT_SECONDS = 6 * 60 * 60
+# Reasoning teacher of homework4.distill: Qwen3.8-27B in FP8 under vLLM on one H100.
+# The timeout bounds the spend of one container at 2 h x $3.95/h.
+TEACHER_GPU = "H100"
+TEACHER_GPU_DOLLARS_PER_HOUR = 3.95
+TEACHER_TIMEOUT_SECONDS = 2 * 60 * 60
+TEACHER_MODEL = "Qwen/Qwen3.8-27B-FP8"
 SYNTHETIC_SUBDIR = "data/synthethic"
+DISTILLED_SUBDIR = "data/distilled"
 
 app = modal.App("homework4")
 
@@ -58,12 +73,15 @@ image = (
     .add_local_dir(PROJECT_DIR / "data/splitted", f"{REMOTE_PROJECT_DIR}/data/splitted")
     .add_local_dir(PROJECT_DIR / "prompts", f"{REMOTE_PROJECT_DIR}/prompts")
 )
-# The synthetic train set of homework4.synthesize is optional: without it locally the
-# image is exactly as before.
-if (PROJECT_DIR / SYNTHETIC_SUBDIR).is_dir():
-    image = image.add_local_dir(
-        PROJECT_DIR / SYNTHETIC_SUBDIR, f"{REMOTE_PROJECT_DIR}/{SYNTHETIC_SUBDIR}"
-    )
+# The synthetic train set of homework4.synthesize and the reasoning train set of
+# homework4.distill are optional: without them locally the image is exactly as before.
+for optional_subdir in (SYNTHETIC_SUBDIR, DISTILLED_SUBDIR):
+    if (PROJECT_DIR / optional_subdir).is_dir():
+        image = image.add_local_dir(
+            PROJECT_DIR / optional_subdir,
+            f"{REMOTE_PROJECT_DIR}/{optional_subdir}",
+            ignore=["*.jsonl"],
+        )
 image = image.add_local_python_source("homework4")
 
 results_volume = modal.Volume.from_name("homework4-results", create_if_missing=True)
@@ -80,6 +98,134 @@ FUNCTION_OPTIONS = {
     "secrets": [hf_secret],
     "volumes": {RESULTS_DIR: results_volume, HF_CACHE_DIR: hf_cache_volume},
 }
+
+
+# vLLM pins its own torch and transformers, so the teacher gets a separate image
+# without the project code; it needs only the model and the Hugging Face cache.
+teacher_image = (
+    modal.Image.debian_slim(python_version="3.12")
+    .uv_pip_install("vllm==0.34.0")
+    .env(
+        {
+            "HF_HOME": HF_CACHE_DIR,
+            "PYTHONUNBUFFERED": "1",
+            "HF_XET_HIGH_PERFORMANCE": "1",
+        }
+    )
+)
+
+
+@app.cls(
+    image=teacher_image,
+    gpu=TEACHER_GPU,
+    timeout=TEACHER_TIMEOUT_SECONDS,
+    secrets=[hf_secret],
+    volumes={HF_CACHE_DIR: hf_cache_volume},
+    max_containers=1,
+    scaledown_window=120,
+)
+class ReasoningTeacher:
+    """A Qwen thinking model under vLLM that answers batches of problems.
+
+    One container is kept warm between the chunks that homework4.distill sends,
+    so the model loads once per run.
+    """
+
+    model: str = modal.parameter(default=TEACHER_MODEL)
+
+    @modal.enter()
+    def load(self) -> None:
+        """Load the model into vLLM and keep its weights in the cache Volume."""
+        from vllm import LLM
+
+        self.llm = LLM(
+            model=self.model,
+            max_model_len=8192,
+            gpu_memory_utilization=0.92,
+            # Qwen3.8 has linear attention layers that need one state block per
+            # running sequence; vLLM's default of 1024 exceeds the blocks of one
+            # H100 and fails at startup.
+            max_num_seqs=256,
+            enable_prefix_caching=True,
+            limit_mm_per_prompt={"image": 0, "video": 0},
+        )
+        self.tokenizer = self.llm.get_tokenizer()
+        hf_cache_volume.commit()
+
+    @modal.method()
+    def generate(
+        self,
+        system_prompt: str,
+        rows: list[dict[str, str]],
+        max_tokens: int,
+        reasoning_effort: str,
+        seed: int,
+    ) -> list[dict]:
+        """Answer every problem with reasoning and a program.
+
+        The chat template opens the assistant turn with <think>, so the generated
+        text is the reasoning, </think> and the final answer.
+
+        Args:
+            system_prompt: tools.txt system prompt.
+            rows: Problems with `id` and `statement`.
+            max_tokens: Most generated tokens per problem, reasoning included.
+            reasoning_effort: low, medium or xhigh, passed to the chat template.
+            seed: Sampling seed of every request.
+
+        Returns:
+            One record per row with id, reasoning, content, finish_reason and
+            usage (prompt, completion and reasoning tokens).
+        """
+        from vllm import SamplingParams
+
+        # Sampling parameters recommended by the model card for thinking mode.
+        sampling = SamplingParams(
+            temperature=1.0,
+            top_p=0.95,
+            top_k=20,
+            min_p=0.0,
+            max_tokens=max_tokens,
+            seed=seed,
+        )
+        conversations = [
+            [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": row["statement"]},
+            ]
+            for row in rows
+        ]
+        outputs = self.llm.chat(
+            conversations,
+            sampling,
+            chat_template_kwargs={"reasoning_effort": reasoning_effort},
+            use_tqdm=False,
+        )
+        records = []
+        for row, output in zip(rows, outputs, strict=True):
+            completion = output.outputs[0]
+            text = completion.text.removeprefix("<think>")
+            reasoning, closed, content = text.partition("</think>")
+            records.append(
+                {
+                    "id": row["id"],
+                    "reasoning": reasoning.strip(),
+                    "content": content.strip() if closed else "",
+                    "finish_reason": completion.finish_reason,
+                    "usage": {
+                        "prompt_tokens": len(output.prompt_token_ids),
+                        "completion_tokens": len(completion.token_ids),
+                        "completion_tokens_details": {
+                            "reasoning_tokens": len(
+                                self.tokenizer.encode(
+                                    reasoning, add_special_tokens=False
+                                )
+                            )
+                        },
+                    },
+                }
+            )
+        return records
 
 
 def run_module(module: str, arguments: list[str]) -> None:
@@ -124,7 +270,12 @@ def evaluate(model: str, output_subdir: str, arguments: list[str]) -> None:
 
 
 @app.function(gpu=TRAINING_GPU, timeout=TRAINING_TIMEOUT_SECONDS, **FUNCTION_OPTIONS)
-def train(run_name: str, arguments: list[str], eval_splits: list[str]) -> str | None:
+def train(
+    run_name: str,
+    arguments: list[str],
+    eval_splits: list[str],
+    eval_method: str = "tools",
+) -> str | None:
     """Run homework4.sft and spawn the evaluation of the trained adapter.
 
     The evaluation is spawned from here rather than from the local entrypoint, so
@@ -134,6 +285,8 @@ def train(run_name: str, arguments: list[str], eval_splits: list[str]) -> str | 
         run_name: Folder under sft/ in the results Volume.
         arguments: Further command line arguments of homework4.sft.
         eval_splits: Splits the adapter is evaluated on; no evaluation when empty.
+        eval_method: Prompting method of the evaluation, such as tools or
+            tools-think.
 
     Returns:
         Id of the spawned evaluation call, or None without evaluation.
@@ -147,7 +300,7 @@ def train(run_name: str, arguments: list[str], eval_splits: list[str]) -> str | 
         output_subdir,
         [
             "--methods",
-            "tools",
+            eval_method,
             "--splits",
             *eval_splits,
             "--adapter",
@@ -197,6 +350,8 @@ def sft_arguments(
     seed: int,
     limit: int = 0,
     data: str = "",
+    system_prompt: str = "",
+    init_adapter: str = "",
 ) -> list[str]:
     """Build the command line arguments of homework4.sft for the sft entrypoint.
 
@@ -210,6 +365,11 @@ def sft_arguments(
         limit: Train on the first N examples only when positive.
         data: Training parquet file relative to the project directory; the
             default of homework4.sft when empty.
+        system_prompt: System prompt file relative to the project directory; the
+            default of homework4.sft when empty.
+        init_adapter: Adapter directory to continue training, such as
+            /results/sft/lora-r16-synth/adapter in the results Volume; a new
+            adapter when empty.
 
     Returns:
         Arguments of homework4.sft, without --output-dir.
@@ -226,6 +386,10 @@ def sft_arguments(
         arguments += ["--limit", str(limit)]
     if data:
         arguments += ["--data", data]
+    if system_prompt:
+        arguments += ["--system-prompt", system_prompt]
+    if init_adapter:
+        arguments += ["--init-adapter", init_adapter]
     return arguments
 
 
@@ -241,6 +405,9 @@ def sft(
     seed: int = 2026,
     eval_splits: str = "validation,test",
     data: str = "",
+    system_prompt: str = "",
+    init_adapter: str = "",
+    eval_method: str = "tools",
 ) -> None:
     """Experiment 2: train a LoRA adapter on the train split, then evaluate it.
 
@@ -257,12 +424,27 @@ def sft(
             no evaluation when empty.
         data: Training parquet file relative to the project directory, such as
             data/synthethic/train.parquet; data/splitted/train.parquet when empty.
+        system_prompt: System prompt file relative to the project directory, such
+            as prompts/tools-think.txt; prompts/tools.txt when empty.
+        init_adapter: Adapter directory in the results Volume to continue
+            training, such as /results/sft/lora-r16-synth/adapter.
+        eval_method: Prompting method of the evaluation; must match the system
+            prompt the adapter was trained with.
     """
     arguments = sft_arguments(
-        epochs, batch_size, learning_rate, lora_rank, lora_alpha, seed, limit, data
+        epochs,
+        batch_size,
+        learning_rate,
+        lora_rank,
+        lora_alpha,
+        seed,
+        limit,
+        data,
+        system_prompt,
+        init_adapter,
     )
     evaluation_id = train.remote(
-        run_name, arguments, eval_splits.split(",") if eval_splits else []
+        run_name, arguments, eval_splits.split(",") if eval_splits else [], eval_method
     )
     print(f"Finished training; outputs in homework4-results:/sft/{run_name}")
     if evaluation_id is not None:

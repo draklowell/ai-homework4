@@ -25,6 +25,8 @@ NUMBER_PATTERN = re.compile(
     r"|(?P<integer>-?\d+)"
 )
 PRINT_CALL_PATTERN = re.compile(r"\bprint\(")
+THINK_OPEN = "<think>"
+THINK_CLOSE = "</think>"
 PREIMPORTED_NAMES: dict[str, object] = {
     name: getattr(module, name)
     for module in (math, fractions)
@@ -180,6 +182,38 @@ def build_program(statement: str, solution: str) -> str:
     output_function = "decimal" if has_decimal else "fraction"
     body = PRINT_CALL_PATTERN.sub(f"{output_function}(", solution).replace("; ", "\n")
     return "\n".join([*header, body])
+
+
+def strip_reasoning(response: str) -> str:
+    """Take the program out of a response that reasons first.
+
+    Args:
+        response: Model response, optionally starting with reasoning enclosed in
+            <think> and </think>.
+
+    Returns:
+        The text after the last </think>; the whole response when it has no
+        reasoning; and an empty string when a <think> is never closed, so that the
+        response fails to execute.
+    """
+    if THINK_CLOSE in response:
+        return response.rsplit(THINK_CLOSE, 1)[1].strip()
+    if THINK_OPEN in response:
+        return ""
+    return response.strip()
+
+
+def format_reasoning_response(reasoning: str, code: str) -> str:
+    """Join reasoning and a program into one response that reasons first.
+
+    Args:
+        reasoning: Reasoning text without the think tags.
+        code: Program in the tools prompt format.
+
+    Returns:
+        `<think>`, the reasoning, `</think>` and the program, one per line.
+    """
+    return f"{THINK_OPEN}\n{reasoning.strip()}\n{THINK_CLOSE}\n{code.strip()}"
 
 
 def raise_timeout(signal_number: int, frame: FrameType | None) -> None:

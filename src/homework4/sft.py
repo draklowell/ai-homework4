@@ -8,6 +8,11 @@ on the same GPU type and library versions give the same adapter.
 
 Usage:
     uv run python -m homework4.sft --output-dir results/sft/lora-r16
+    # Continue a trained adapter on reasoning-first responses (homework4.distill).
+    uv run python -m homework4.sft --output-dir results/sft/lora-r16-synth-think \
+        --data data/distilled/train.parquet --epochs 1 \
+        --system-prompt prompts/tools-think.txt \
+        --init-adapter results/sft/lora-r16-synth/adapter
 """
 
 import argparse
@@ -20,7 +25,7 @@ from pathlib import Path
 import numpy as np
 import polars as pl
 import torch
-from peft import LoraConfig, get_peft_model
+from peft import LoraConfig, PeftModel, get_peft_model
 from transformers import (
     Gemma3ForConditionalGeneration,
     GemmaTokenizer,
@@ -69,6 +74,15 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument("--lora-rank", type=int, default=16)
     parser.add_argument("--lora-alpha", type=int, default=32)
     parser.add_argument("--lora-dropout", type=float, default=0.05)
+    parser.add_argument(
+        "--init-adapter",
+        type=Path,
+        default=None,
+        help=(
+            "Continue training this LoRA adapter instead of a new one; its rank, "
+            "alpha, dropout and target modules replace the --lora-* options."
+        ),
+    )
     parser.add_argument("--seed", type=int, default=SEED)
     parser.add_argument("--log-every-steps", type=int, default=10)
     return parser.parse_args()
@@ -226,17 +240,30 @@ def main() -> None:
     )
     model.enable_input_require_grads()
     torch.manual_seed(arguments.seed)
-    model = get_peft_model(
-        model,
-        LoraConfig(
-            r=arguments.lora_rank,
-            lora_alpha=arguments.lora_alpha,
-            lora_dropout=arguments.lora_dropout,
-            target_modules=LORA_TARGET_MODULES,
-            bias="none",
-            task_type="CAUSAL_LM",
-        ),
-    )
+    if arguments.init_adapter is not None:
+        logger.info("Continuing training of adapter %s", arguments.init_adapter)
+        model = PeftModel.from_pretrained(
+            model, arguments.init_adapter, is_trainable=True
+        )
+        lora_config = model.peft_config["default"]
+        logger.info(
+            "Adapter rank %d, alpha %d, dropout %.2f",
+            lora_config.r,
+            lora_config.lora_alpha,
+            lora_config.lora_dropout,
+        )
+    else:
+        model = get_peft_model(
+            model,
+            LoraConfig(
+                r=arguments.lora_rank,
+                lora_alpha=arguments.lora_alpha,
+                lora_dropout=arguments.lora_dropout,
+                target_modules=LORA_TARGET_MODULES,
+                bias="none",
+                task_type="CAUSAL_LM",
+            ),
+        )
     trainable, total = model.get_nb_trainable_parameters()
     logger.info(
         "Trainable parameters %d of %d (%.3f%%)",

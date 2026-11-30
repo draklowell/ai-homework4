@@ -6,8 +6,9 @@ prompting method writes {output_dir}/{method}_{model}/:
     {split}.csv       for labelled splits: id, answer, prediction, error, response
     submission.csv    for test: id, answer
     test.csv          for test: id, prediction, error, response (raw responses)
-Responses of the tools method are executed in the sandbox of homework4.programs;
-the others are taken as the answer after stripping whitespace.
+Responses of the tools method are executed in the sandbox of homework4.programs,
+those of tools-think after removing their <think>...</think> reasoning; the others
+are taken as the answer after stripping whitespace.
 
 Usage:
     uv run python -m homework4.evaluate --model gemma
@@ -24,13 +25,15 @@ import polars as pl
 
 from homework4.config import MODEL_NAMES, PROMPTS_DIR, RESULTS_DIR, SEED, SPLITTED_DIR
 from homework4.hf import generate_responses, load_model
-from homework4.programs import execute_code
+from homework4.programs import execute_code, strip_reasoning
 from homework4.runtime import enable_determinism, setup_logging
 
 logger = logging.getLogger(__name__)
 
-MAX_NEW_TOKENS = {"zero-shot": 32, "few-shot": 32, "tools": 512}
-CODE_PROMPTING_METHODS = {"tools"}
+# tools-think reasons inside <think>...</think> (up to 1024 tokens) before the program.
+MAX_NEW_TOKENS = {"zero-shot": 32, "few-shot": 32, "tools": 512, "tools-think": 1536}
+CODE_PROMPTING_METHODS = {"tools", "tools-think"}
+REASONING_METHODS = {"tools-think"}
 SPLITS = ("train", "validation", "test")
 
 
@@ -123,8 +126,9 @@ def build_predictions(
 ) -> pl.DataFrame:
     """Turn the responses of one prompting method into predicted answers.
 
-    Responses of a code prompting method are executed, the others are stripped of
-    surrounding whitespace and taken as the answer.
+    Responses of a code prompting method are executed, after removing the
+    reasoning of a reasoning method; the others are stripped of surrounding
+    whitespace and taken as the answer. The raw response is kept either way.
 
     Args:
         method: Name of the prompting method.
@@ -136,7 +140,12 @@ def build_predictions(
         Columns id, prediction, error and response.
     """
     if method in CODE_PROMPTING_METHODS:
-        executions = [execute_code(response, timeout) for response in responses]
+        programs = (
+            [strip_reasoning(response) for response in responses]
+            if method in REASONING_METHODS
+            else responses
+        )
+        executions = [execute_code(program, timeout) for program in programs]
     else:
         executions = [(response.strip(), None) for response in responses]
     return problems.select("id").with_columns(
