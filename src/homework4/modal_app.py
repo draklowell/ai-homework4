@@ -47,9 +47,7 @@ TRAINING_GPU = "L40S"
 EVALUATION_TIMEOUT_SECONDS = 10 * 60 * 60
 TRAINING_TIMEOUT_SECONDS = 6 * 60 * 60
 # Reasoning teacher of homework4.distill: Qwen3.8-27B in FP8 under vLLM on one H100.
-# The timeout bounds the spend of one container at 2 h x $3.95/h.
 TEACHER_GPU = "H100"
-TEACHER_GPU_DOLLARS_PER_HOUR = 3.95
 TEACHER_TIMEOUT_SECONDS = 2 * 60 * 60
 TEACHER_MODEL = "Qwen/Qwen3.8-27B-FP8"
 SYNTHETIC_SUBDIR = "data/synthethic"
