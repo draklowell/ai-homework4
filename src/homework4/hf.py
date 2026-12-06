@@ -13,13 +13,14 @@ logger = logging.getLogger(__name__)
 
 
 def load_model(
-    model_name: str, adapter: Path | None = None
+    model_name: str, adapter: str | Path | None = None
 ) -> tuple[Gemma3ForConditionalGeneration, GemmaTokenizer]:
     """Load a model in bfloat16 on the GPU with a tokenizer that pads on the left.
 
     Args:
         model_name: Hugging Face model id.
-        adapter: LoRA adapter directory merged into the model, if any.
+        adapter: LoRA adapter merged into the model, if any: a local directory or
+            a Hugging Face repo id such as draklowell/USM-SLM-Gemma.
 
     Returns:
         The model and its tokenizer.
@@ -33,7 +34,7 @@ def load_model(
         from peft import PeftModel
 
         logger.info("Merging LoRA adapter %s", adapter)
-        model = PeftModel.from_pretrained(model, adapter).merge_and_unload()
+        model = PeftModel.from_pretrained(model, str(adapter)).merge_and_unload()
     return model, tokenizer
 
 

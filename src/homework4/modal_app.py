@@ -23,6 +23,10 @@ Usage:
         --init-adapter /results/sft/lora-r16-synth/adapter --eval-method tools-think
     modal volume get homework4-results sft/lora-r16-synth-think results/sft/
 
+    # Final submission without training: the published adapter on an A10.
+    modal run -m homework4.modal_app::predict
+    modal volume get homework4-results predict results/
+
 Outputs go to the `homework4-results` Volume, mirroring the local results/ folder.
 The GPU types and every library version are pinned, because deterministic runs
 reproduce bit for bit only on the same hardware and software. The Hugging Face
@@ -448,3 +452,31 @@ def sft(
     if evaluation_id is not None:
         modal.FunctionCall.from_id(evaluation_id).get()
         print(f"Finished evaluation; results in homework4-results:/sft/{run_name}")
+
+
+@app.local_entrypoint()
+def predict(
+    adapter: str = "draklowell/USM-SLM-Gemma",
+    method: str = "tools-think",
+    splits: str = "validation,test",
+    output_subdir: str = "predict",
+) -> None:
+    """Answer the chosen splits with a trained adapter, without training.
+
+    With the defaults this repeats the evaluation of the final submission: the
+    published lora-r16-synth-think adapter, the tools-think prompting method, and
+    validation before test in one A10 container, as in the sft entrypoint.
+
+    Args:
+        adapter: Hugging Face repo id of the adapter, or its directory in the
+            results Volume, such as /results/sft/lora-r16-synth-think/adapter.
+        method: Prompting method the adapter was trained with.
+        splits: Comma separated splits; test writes submission.csv.
+        output_subdir: Folder in the results Volume that receives the outputs.
+    """
+    evaluate.remote(
+        "gemma",
+        output_subdir,
+        ["--methods", method, "--splits", *splits.split(","), "--adapter", adapter],
+    )
+    print(f"Finished; results in homework4-results:/{output_subdir}/{method}_gemma")

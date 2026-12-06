@@ -108,9 +108,11 @@ def parse_arguments() -> argparse.Namespace:
     )
     parser.add_argument(
         "--adapter",
-        type=Path,
         default=None,
-        help="LoRA adapter directory merged into the model before generation.",
+        help=(
+            "LoRA adapter merged into the model before generation: a local "
+            "directory or a Hugging Face repo id such as draklowell/USM-SLM-Gemma."
+        ),
     )
     parser.add_argument(
         "--execution-timeout",
